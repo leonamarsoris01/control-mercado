@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tasas y precios</title>
+<style>
+:root{--bg:#f5f5f2;--card:#fff;--tx:#1b1b19;--mu:#66665f;--bd:#d9d9d2;--ac:#0f6b4f;--er:#a32020;--wa:#8a5a00}
+@media(prefers-color-scheme:dark){:root{--bg:#141412;--card:#1f1f1c;--tx:#eeeee8;--mu:#a3a39b;--bd:#383833;--ac:#3fbf93;--er:#ff7b72;--wa:#e5b04c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:12px}
+section{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin-bottom:12px}
+h2{font-size:1.05rem;margin:0 0 10px}
+label{display:block;font-size:.85rem;color:var(--mu);margin:8px 0 2px}
+input,select,button{font:inherit;width:100%;min-height:46px;border-radius:8px;border:1px solid var(--bd);padding:8px;background:var(--card);color:var(--tx)}
+button{background:var(--ac);color:var(--bg);border:0;font-weight:600;margin-top:10px}
+button.sec{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+.row{display:flex;gap:8px}.row>*{flex:1;min-width:0}
+.big{font-size:1.7rem;font-weight:700}.date{font-size:1.25rem;font-weight:700;color:var(--wa)}
+.mu{color:var(--mu);font-size:.85rem}.er{color:var(--er)}
+.item{border-top:1px solid var(--bd);padding:10px 0}
+pre{white-space:pre-wrap;word-break:break-all;max-height:180px;overflow:auto;font-size:.75rem}
+summary{cursor:pointer;font-weight:600}
+</style>
+</head>
+<body>
+<main>
+<section><h2>Tasas actuales (CUP)</h2><div id="current"></div></section>
+
+<section><h2>Tasa manual</h2>
+  <div class="row"><select id="mCur"><option>USD</option><option>EUR</option><option>MLC</option></select>
+  <input id="mVal" inputmode="decimal" placeholder="CUP por 1"></div>
+  <button id="mSave">Guardar tasa</button>
+</section>
+
+<section><h2>elTOQUE (opcional)</h2>
+  <button id="fetchBtn">Actualizar desde elTOQUE</button>
+  <div id="apiMsg" role="status"></div>
+  <div id="mapping"></div>
+  <details><summary>Ajustes de la API</summary>
+    <label for="token">Token (se guarda solo en este teléfono)</label><input id="token" type="password" autocomplete="off">
+    <label for="url">Dirección</label><input id="url">
+    <label for="params">Parámetros según la documentación (admite {hoy} y {ayer})</label><input id="params" placeholder="nombre=valor&amp;otro=valor">
+    <button class="sec" id="apiSave">Guardar ajustes</button>
+  </details>
+</section>
+
+<section><h2>Precios por aprobar</h2><div id="suggest"></div></section>
+
+<section><details><summary>Productos y reglas de precio</summary>
+  <div class="row">
+    <div><label for="tax">Impuestos sobre venta %</label><input id="tax" inputmode="decimal"></div>
+    <div><label for="margin">Margen deseado %</label><input id="margin" inputmode="decimal"></div>
+  </div>
+  <div class="row">
+    <div><label for="th">Avisar si la tasa varía más de %</label><input id="th" inputmode="decimal"></div>
+    <div><label for="round">Redondear hacia arriba a</label><select id="round"><option value="1">1 CUP</option><option value="5">5 CUP</option><option value="10">10 CUP</option><option value="50">50 CUP</option></select></div>
+  </div>
+  <button class="sec" id="rulesSave">Guardar reglas</button>
+  <label for="pName">Producto (mismo nombre = actualizar)</label><input id="pName">
+  <div class="row">
+    <div><label for="pCost">Costo de reposición</label><input id="pCost" inputmode="decimal"></div>
+    <div><label for="pCur">Moneda</label><select id="pCur"><option>USD</option><option>EUR</option><option>MLC</option><option>CUP</option></select></div>
+  </div>
+  <label for="pExtra">Gastos por unidad (CUP)</label><input id="pExtra" inputmode="decimal" value="0">
+  <button id="pSave">Guardar producto</button>
+  <div id="products"></div>
+</details></section>
+
+<section><details><summary>Historial de tasas</summary><div id="history"></div></details></section>
+<section><details><summary>Respaldo</summary>
+  <button class="sec" id="exp">Exportar respaldo (sin el token)</button>
+  <label for="imp">Importar respaldo (reemplaza los datos actuales)</label><input id="imp" type="file" accept=".json">
+</details></section>
+</main>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const FX=["USD","EUR","MLC"];
+const DEFAULT={rates:[],products:[],approvals:[],rules:{tax:null,margin:null,th:300,round:5},
+  api:{token:"",url:"https://tasas.eltoque.com/v1/trmi",params:"",map:{}}};
+let S=structuredClone(DEFAULT), db;
+
+/* Dinero y tasas en centavos, porcentajes en centésimas (11% = 1100). */
+function toInt(v){
+  const t=String(v).trim().replace(",",".");
+  if(!/^\d+(\.\d{1,2})?$/.test(t)) return null;
+  return Math.round(Number(t)*100);
+}
+const money=c=>(c/100).toLocaleString("es-CU",{minimumFractionDigits:2,maximumFractionDigits:2});
+const when=iso=>new Date(iso).toLocaleString("es-CU",{dateStyle:"medium",timeStyle:"short"});
+const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const lastRate=cur=>cur==="CUP"?{value:100}:S.rates.filter(r=>r.cur===cur).at(-1);
+
+function calcPrice(p,rateCents,rules){
+  const {tax,margin,round}=rules;
+  if(tax===null||margin===null) return {error:"Falta indicar impuestos y margen."};
+  if(tax+margin>=10000) return {error:"Impuestos + margen es 100% o más: no existe precio posible."};
+  const cost=p.cost*rateCents/100+p.extra;
+  const raw=cost*10000/(10000-tax-margin);
+  const step=round*100;
+  return {cost:Math.round(cost),raw:Math.round(raw),price:Math.ceil(raw/step-1e-9)*step};
+}
+const lastApproval=p=>S.approvals.filter(a=>a.product===p.id).at(-1);
+/* La variación se mide contra la tasa de la última aprobación, así que las subidas pequeñas se acumulan. */
+function pending(){
+  return S.products.map(p=>{
+    const r=lastRate(p.cur); if(!r) return {p,error:"Sin tasa de "+p.cur};
+    const a=lastApproval(p);
+    const change=a?(r.value-a.rate)/a.rate*10000:null;
+    const stale=!a||a.rev!==p.rev||Math.abs(change)>S.rules.th;
+    return stale?{p,a,change,rate:r.value,...calcPrice(p,r.value,S.rules)}:null;
+  }).filter(Boolean);
+}
+
+function openDB(){return new Promise((ok,ko)=>{
+  const q=indexedDB.open("mercado-tasas",1);
+  q.onupgradeneeded=()=>q.result.createObjectStore("kv");
+  q.onsuccess=()=>ok(q.result); q.onerror=()=>ko(q.error);
+});}
+const read=()=>new Promise((ok,ko)=>{const q=db.transaction("kv").objectStore("kv").get("state");q.onsuccess=()=>ok(q.result);q.onerror=()=>ko(q.error);});
+function save(){
+  render();
+  if(!db) return;
+  const t=db.transaction("kv","readwrite"); t.objectStore("kv").put(S,"state");
+  t.onerror=t.onabort=()=>alert("NO se pudo guardar. Exporta un respaldo ahora.");
+}
+
+function addRate(cur,value,source){
+  const prev=lastRate(cur);
+  if(prev&&Math.abs(value-prev.value)/prev.value>0.15&&
+     !confirm(`${cur} pasaría de ${money(prev.value)} a ${money(value)}. ¿Es correcto?`)) return false;
+  S.rates.push({cur,value,source,at:new Date().toISOString()}); return true;
+}
+
+/* No se asume el formato de la respuesta: se listan sus números y el dueño elige cuál es cada moneda. */
+function numericLeaves(o,path=[],out=[]){
+  if(o&&typeof o==="object") for(const [k,v] of Object.entries(o)) numericLeaves(v,[...path,k],out);
+  else if((typeof o==="number"||(typeof o==="string"&&/^\d+(\.\d+)?$/.test(o)))&&Number(o)>0) out.push({path,value:Number(o)});
+  return out;
+}
+const getPath=(o,path)=>path.reduce((x,k)=>x?.[k],o);
+function say(html,bad){$("apiMsg").innerHTML=`<p class="${bad?"er":""}">${html}</p>`;}
+const fallback=()=>" Se sigue usando la última tasa guardada (mira su fecha arriba).";
+
+async function fetchRates(){
+  const {token,url,params}=S.api;
+  $("mapping").innerHTML="";
+  if(!token) return say("Escribe tu token en Ajustes de la API.",true);
+  const day=n=>{const d=new Date(Date.now()-n*864e5);return [d.getFullYear(),d.getMonth()+1,d.getDate()].map(x=>String(x).padStart(2,"0")).join("-");};
+  const q=params.replaceAll("{hoy}",day(0)).replaceAll("{ayer}",day(1));
+  const full=url+(q?(url.includes("?")?"&":"?")+q:"");
+  if(!full.startsWith("https://")) return say("La dirección debe empezar por https:// para no exponer el token.",true);
+  if(!navigator.onLine) return say("Sin internet."+fallback(),true);
+  $("fetchBtn").disabled=true; say("Consultando…");
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),20000);
+  try{
+    const res=await fetch(full,{headers:{Authorization:"Bearer "+token},signal:ctl.signal,cache:"no-store"});
+    const text=await res.text();
+    if(!res.ok){
+      const why=res.status===401||res.status===403?"Token rechazado o acceso denegado.":res.status===429?"Límite de peticiones alcanzado.":"El servidor devolvió un error.";
+      say(`${why} (HTTP ${res.status})${fallback()}<pre>${esc(text.slice(0,600))}</pre>`,true); return;
+    }
+    let data; try{data=JSON.parse(text);}catch{say("La respuesta no es JSON."+fallback()+`<pre>${esc(text.slice(0,600))}</pre>`,true);return;}
+    applyResponse(data,text);
+  }catch(e){
+    if(e.name==="AbortError"){say("La conexión tardó demasiado."+fallback(),true);return;}
+    let reachable=false;
+    try{await fetch(url,{mode:"no-cors",cache:"no-store",signal:AbortSignal.timeout(10000)});reachable=true;}catch{}
+    say((reachable
+      ?"<b>Probable bloqueo CORS:</b> el servidor responde, pero el navegador no deja leer la respuesta con tu token. Solución: un pequeño servidor intermedio tuyo que llame a elTOQUE, guarde el token y permita tu app; luego pones su dirección en Ajustes. Mientras tanto, usa la tasa manual."
+      :"No se pudo llegar al servidor (conexión caída o acceso bloqueado).")+fallback(),true);
+  }finally{clearTimeout(timer);$("fetchBtn").disabled=false;}
+}
+
+function applyResponse(data,text){
+  const done=[];
+  for(const cur of FX){
+    const path=S.api.map[cur]; if(!path) continue;
+    const v=Number(getPath(data,path));
+    if(v>0&&addRate(cur,Math.round(v*100),"elTOQUE")) done.push(cur);
+  }
+  if(done.length) save();
+  const mapped=Object.keys(S.api.map);
+  const missing=mapped.filter(c=>!done.includes(c));
+  say(done.length?"Actualizado: "+done.join(", ")+(missing.length?". NO actualizado: "+missing.join(", "):""):"Respuesta recibida, pero no se guardó ninguna tasa.",!done.length||missing.length>0);
+  const leaves=numericLeaves(data).slice(0,100);
+  const opts=cur=>`<option value="">No usar</option>`+leaves.map((l,i)=>`<option value="${i}" ${JSON.stringify(l.path)===JSON.stringify(S.api.map[cur])?"selected":""}>${esc(l.path.join(" › "))} = ${l.value}</option>`).join("");
+  $("mapping").innerHTML=`<details ${mapped.length?"":"open"}><summary>Indicar qué dato es cada moneda</summary>`+
+    FX.map(c=>`<label>${c}</label><select data-map="${c}">${opts(c)}</select>`).join("")+
+    `<button id="mapSave">Guardar y aplicar</button><pre>${esc(text.slice(0,1500))}</pre></details>`;
+  $("mapSave").onclick=()=>{
+    S.api.map={};
+    document.querySelectorAll("[data-map]").forEach(s=>{if(s.value!=="")S.api.map[s.dataset.map]=leaves[s.value].path;});
+    save(); applyResponse(data,text);
+  };
+}
+
+function approve(ids){
+  const list=pending().filter(x=>ids.includes(x.p.id)&&x.price!==undefined);
+  for(const x of list) S.approvals.push({product:x.p.id,price:x.price,rate:x.rate,rev:x.p.rev,
+    cost:x.cost,rules:{...S.rules},at:new Date().toISOString()});
+  save();
+}
+
+function render(){
+  $("current").innerHTML=FX.map(c=>{const r=lastRate(c);return r
+    ?`<div class="item"><div class="big">1 ${c} = ${money(r.value)}</div><div class="date">${when(r.at)}</div><div class="mu">${esc(r.source)}</div></div>`
+    :`<div class="item mu">${c}: sin tasa</div>`;}).join("");
+  const pend=pending(), ok=pend.filter(x=>x.price!==undefined);
+  $("suggest").innerHTML=pend.length?pend.map(x=>`<div class="item"><b>${esc(x.p.name)}</b>`+
+    (x.error?`<div class="er">${esc(x.error)}</div>`:
+    `<div>${x.a?money(x.a.price)+" → ":""}<span class="big">${money(x.price)}</span></div>
+     <div class="mu">Costo ${money(x.cost)} · sin redondear ${money(x.raw)}${x.change?` · tasa ${x.change>0?"+":""}${(x.change/100).toFixed(1)}%`:""}</div>
+     <button class="sec" data-ok="${x.p.id}">Aprobar</button>`)+`</div>`).join("")
+    +(ok.length>1?`<button id="allOk">Aprobar los ${ok.length}</button>`:"")
+    :`<p class="mu">No hay precios pendientes.</p>`;
+  document.querySelectorAll("[data-ok]").forEach(b=>b.onclick=()=>approve([b.dataset.ok]));
+  if($("allOk")) $("allOk").onclick=()=>{if(confirm(`¿Aprobar ${ok.length} precios?`))approve(ok.map(x=>x.p.id));};
+  $("products").innerHTML=S.products.map(p=>{const a=lastApproval(p);return `<div class="item"><b>${esc(p.name)}</b><div class="mu">Costo ${money(p.cost)} ${p.cur} · gastos ${money(p.extra)} CUP · precio vigente: ${a?money(a.price):"ninguno"}</div></div>`;}).join("");
+  $("history").innerHTML=S.rates.slice(-100).reverse().map(r=>`<div class="item">${r.cur} ${money(r.value)} <span class="mu">· ${when(r.at)} · ${esc(r.source)}</span></div>`).join("")||`<p class="mu">Vacío.</p>`;
+}
+function fillForms(){
+  const pc=v=>v===null?"":String(v/100);
+  $("tax").value=pc(S.rules.tax); $("margin").value=pc(S.rules.margin); $("th").value=pc(S.rules.th); $("round").value=S.rules.round;
+  $("token").value=S.api.token; $("url").value=S.api.url; $("params").value=S.api.params;
+}
+
+$("mSave").onclick=()=>{const v=toInt($("mVal").value);if(!v)return alert("Escribe una tasa mayor que cero, con 2 decimales como máximo.");
+  if(addRate($("mCur").value,v,"Manual")){$("mVal").value="";save();}};
+$("rulesSave").onclick=()=>{const tax=toInt($("tax").value),margin=toInt($("margin").value),th=toInt($("th").value);
+  if(tax===null||margin===null||th===null)return alert("Completa los porcentajes (por ejemplo 11 o 11,5).");
+  if(tax+margin>=10000)return alert("Error: impuestos + margen no puede ser 100% o más.");
+  S.rules={tax,margin,th,round:Number($("round").value)};
+  S.products.forEach(p=>p.rev++); save();};
+$("pSave").onclick=()=>{const name=$("pName").value.trim(),cost=toInt($("pCost").value),extra=toInt($("pExtra").value||"0");
+  if(!name||!cost||extra===null)return alert("Revisa nombre, costo y gastos.");
+  const data={name,cost,extra,cur:$("pCur").value};
+  const p=S.products.find(x=>x.name.toLowerCase()===name.toLowerCase());
+  if(p)Object.assign(p,data,{rev:p.rev+1});else S.products.push({id:Date.now().toString(36),rev:1,...data});
+  $("pName").value=$("pCost").value="";$("pExtra").value="0";save();};
+$("apiSave").onclick=()=>{S.api.token=$("token").value.trim();S.api.url=$("url").value.trim();S.api.params=$("params").value.trim().replace(/^\?/,"");save();say("Ajustes guardados.");};
+$("fetchBtn").onclick=fetchRates;
+$("exp").onclick=()=>{const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({...S,api:{...S.api,token:""}},null,1)],{type:"application/json"}));
+  a.download="respaldo-tasas-"+new Date().toISOString().slice(0,10)+".json";a.click();};
+$("imp").onchange=async e=>{try{
+  const d=JSON.parse(await e.target.files[0].text());
+  if(![d.rates,d.products,d.approvals].every(Array.isArray)||!d.rules||!d.api)throw 0;
+  if(!confirm("Se reemplazarán los datos actuales. ¿Seguir?"))return;
+  d.api.token=S.api.token; d.api.url=S.api.url; S=d; fillForms(); save();
+}catch{alert("Ese archivo no es un respaldo válido.");}finally{e.target.value="";}};
+
+(async()=>{
+  try{db=await openDB();S=(await read())||S;navigator.storage?.persist?.();}
+  catch{alert("Este navegador no permite guardar datos. Nada quedará registrado.");}
+  fillForms();render();
+})();
+</script>
+</body>
+</html>
